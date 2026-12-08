@@ -1,4 +1,4 @@
-name: Window
+name: Window RDP via ngrok
 
 on:
   workflow_dispatch:
@@ -6,34 +6,82 @@ on:
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 350   # Tăng thời gian chờ, tránh bị hủy sau 30 phút mặc định
     steps:
-      - name: download ngrok
+      - name: Download ngrok
         shell: powershell
         run: |
           Invoke-WebRequest https://bin.equinox.io/c/4VmDzA7iaHb/ngrok-stable-windows-amd64.zip -OutFile ngrok.zip
           Expand-Archive ngrok.zip
-      - name: run ngrok
+
+      - name: Authenticate ngrok
         shell: powershell
-        run: |
-          .\ngrok\ngrok.exe authtoken $Env:NGROK_AUTH_TOKEN
-          Start-Process Powershell -ArgumentList '-Noexit -Command ".\ngrok\ngrok.exe tcp 3389"'
+        run: .\ngrok\ngrok.exe authtoken $Env:NGROK_AUTH_TOKEN
         env:
           NGROK_AUTH_TOKEN: ${{ secrets.NGROK_AUTH_TOKEN }}
-          
-      - name: Activating RDP access.
-        run: | 
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server'-name "fDenyTSConnections" -Value 0
+
+      - name: Start ngrok tunnel (background)
+        shell: powershell
+        run: |
+          # Dùng Start-Job để ngrok chạy nền và không bị kill khi step kết thúc
+          Start-Job -ScriptBlock {
+            & ".\ngrok\ngrok.exe" tcp 3389
+          }
+          # Đợi ngrok khởi động và mở API local trên cổng 4040
+          Start-Sleep -Seconds 15
+
+      - name: Activate RDP access
+        shell: powershell
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
           Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -name "UserAuthentication" -Value 1
-        
-      - name: Change pass for RDP.
-        env: 
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 1
+
+      - name: Change password for runneradmin
+        shell: powershell
+        env:
           ADMINPASSWORD: ${{ secrets.ADMINPASSWORD }}
-        run: net user runneradmin $Env:ADMINPASSWORD
-        
-      - name: Get Ngrok 
-        run: Invoke-WebRequest http://localhost:4040/api/tunnels
-        
-      - name: Run loop
-        run: ping -t localhost
-        
+        run: |
+          # Sử dụng Set-LocalUser an toàn hơn net user
+          Set-LocalUser -Name "runneradmin" -Password (ConvertTo-SecureString $Env:ADMINPASSWORD -AsPlainText -Force)
+
+      - name: Get Ngrok public URL
+        shell: powershell
+        run: |
+          # Thử lại vài lần nếu API chưa sẵn sàng
+          $maxRetries = 5
+          $retryCount = 0
+          $url = $null
+          while (-not $url -and $retryCount -lt $maxRetries) {
+            try {
+              $response = Invoke-RestMethod -Uri "http://localhost:4040/api/tunnels" -ErrorAction Stop
+              $url = $response.tunnels[0].public_url
+            } catch {
+              Write-Host "Lấy URL thất bại, thử lại sau 5 giây..."
+              Start-Sleep -Seconds 5
+              $retryCount++
+            }
+          }
+          if ($url) {
+            Write-Host "NGROK_PUBLIC_URL=$url" >> $env:GITHUB_ENV
+            Write-Host "Địa chỉ RDP công khai: $url"
+          } else {
+            Write-Error "Không thể lấy URL từ ngrok sau nhiều lần thử."
+            exit 1
+          }
+
+      - name: Keep runner alive (heartbeat)
+        shell: powershell
+        run: |
+          # Vòng lặp vô hạn nhưng có kiểm tra để tránh treo hoàn toàn
+          # Gửi heartbeat mỗi 5 phút để ngrok không bị ngắt do không có traffic
+          while ($true) {
+            try {
+              # Ping nhẹ đến API local để giữ tiến trình ngrok "thức"
+              Invoke-WebRequest -Uri "http://localhost:4040/api/tunnels" -UseBasicParsing -TimeoutSec 10 | Out-Null
+              Write-Host "$(Get-Date -Format 'HH:mm:ss') - Heartbeat OK"
+            } catch {
+              Write-Host "$(Get-Date -Format 'HH:mm:ss') - Heartbeat thất bại"
+            }
+            Start-Sleep -Seconds 300   # 5 phút
+          }
