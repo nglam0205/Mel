@@ -1,4 +1,4 @@
-name: Windows RDP via zrok
+name: Windows RDP via zrok v2.0.11
 
 on:
   workflow_dispatch:
@@ -9,53 +9,63 @@ jobs:
     timeout-minutes: 350
 
     steps:
-      - name: Download zrok
+      - name: Download and extract zrok v2.0.11
         shell: powershell
         run: |
-          Invoke-WebRequest -Uri "https://github.com/openziti/zrok/releases/latest/download/zrok_0.4.0_windows_amd64.tar.gz" -OutFile "zrok.tar.gz"
+          $url = "https://github.com/openziti/zrok/releases/download/v2.0.11/zrok_2.0.11_windows_amd64.tar.gz"
+          Invoke-WebRequest -Uri $url -OutFile "zrok.tar.gz"
+          # Giải nén vào thư mục hiện tại
           tar -xzf zrok.tar.gz
-          Move-Item .\zrok.exe C:\Windows\zrok.exe -Force
+          # Kiểm tra file thực thi (có thể là zrok.exe hoặc zrok2.exe)
+          Get-ChildItem .\zrok*.exe
 
-      - name: Enable zrok
+      - name: Enable zrok account
         shell: powershell
         env:
           ZROK_TOKEN: ${{ secrets.ZROK_TOKEN }}
         run: |
-          zrok enable $Env:ZROK_TOKEN
+          # Thử cả hai tên file để đảm bảo tương thích
+          if (Test-Path ".\zrok2.exe") { .\zrok2.exe enable $Env:ZROK_TOKEN }
+          elseif (Test-Path ".\zrok.exe") { .\zrok.exe enable $Env:ZROK_TOKEN }
+          else { Write-Error "Không tìm thấy file thực thi zrok"; exit 1 }
 
-      - name: Activate RDP
-        shell: powershell
-        run: |
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
-          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 1
-
-      - name: Set admin password
+      - name: Activate RDP & Set password
         shell: powershell
         env:
           ADMINPASSWORD: ${{ secrets.ADMINPASSWORD }}
         run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 1
           Set-LocalUser -Name "runneradmin" -Password (ConvertTo-SecureString $Env:ADMINPASSWORD -AsPlainText -Force)
 
-      - name: Start zrok tunnel (background)
+      - name: Start zrok TCP tunnel for RDP
         shell: powershell
         run: |
+          # Xác định file thực thi
+          $zrok = if (Test-Path ".\zrok2.exe") { ".\zrok2.exe" } else { ".\zrok.exe" }
+          # Chạy nền tunnel tới cổng RDP 3389
           Start-Job -ScriptBlock {
-            zrok share private --backend-mode tcpTunnel localhost:3389
-          }
-          Start-Sleep -Seconds 15
+            param($exe)
+            & $exe share private --backend-mode tcpTunnel localhost:3389
+          } -ArgumentList $zrok
+          Start-Sleep -Seconds 15  # Đợi tunnel khởi tạo
 
       - name: Get zrok share token
         shell: powershell
         run: |
-          # Chờ zrok khởi tạo share và lấy token
+          $zrok = if (Test-Path ".\zrok2.exe") { ".\zrok2.exe" } else { ".\zrok.exe" }
           $maxRetries = 10
           $retry = 0
           $shareToken = $null
           while (-not $shareToken -and $retry -lt $maxRetries) {
             try {
-              $shares = zrok list shares --json | ConvertFrom-Json
-              $shareToken = $shares[0].token
+              # Lấy danh sách share dưới dạng JSON và trích xuất token
+              $sharesJson = & $zrok list shares --json 2>$null
+              if ($sharesJson) {
+                $shares = $sharesJson | ConvertFrom-Json
+                $shareToken = $shares[0].token
+              }
               if (-not $shareToken) { throw "Chưa có share" }
             } catch {
               Start-Sleep -Seconds 3
@@ -65,8 +75,8 @@ jobs:
           if (-not $shareToken) { Write-Error "Không lấy được zrok share token"; exit 1 }
           Write-Host "ZROK_SHARE_TOKEN=$shareToken" >> $env:GITHUB_ENV
           Write-Host "✅ ZROK SHARE TOKEN: $shareToken"
-          Write-Host "Trên máy client, chạy: zrok access private $shareToken --bind localhost:33389"
-          Write-Host "Sau đó kết nối RDP tới localhost:33389"
+          Write-Host "Trên máy client, chạy: $zrok access private $shareToken --bind localhost:33389"
+          Write-Host "Sau đó kết nối RDP tới localhost:33389 với user runneradmin"
 
       - name: Keep runner alive
         shell: powershell
